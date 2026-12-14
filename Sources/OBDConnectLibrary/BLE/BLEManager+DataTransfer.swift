@@ -107,7 +107,10 @@ extension BLEManager {
                 }
                 
                 // 如果通知和写入用的是同一个 UUID，需要等待响应
-                if self.notifyUUID == self.writeUUID {
+                self.configStateLock.lock()
+                let isSameUuid = (self.notifyUUID != nil && self.notifyUUID == self.writeUUID)
+                self.configStateLock.unlock()
+                if isSameUuid {
                     self.waitForBlockResponse(timeout: self.RECEIVE_TIMEOUT) { responseResult in
                         if case .failure = responseResult {
                             logE("\(self.TAG): Block \(currentBlock) wait for response failed")
@@ -132,7 +135,12 @@ extension BLEManager {
     
     /// 分片数据写入
     private func writeData(_ dataArray: Data, timeout: TimeInterval, forceDefaultWrite: Bool, completion: @escaping (Result<Bool, ConnectError>) -> Void) {
-        guard let characteristic = readWriteCharacteristic else {
+        configStateLock.lock()
+        let characteristic = readWriteCharacteristic
+        let activeWriteType = writeType
+        configStateLock.unlock()
+        
+        guard let characteristic = characteristic else {
             let errorMsg = "GattCharacteristic is null."
             logE("\(TAG): writeData: \(errorMsg)")
             completion(.failure(.sendFailed(underlyingError: NSError(domain: "BLE", code: -1, userInfo: [NSLocalizedDescriptionKey: errorMsg]))))
@@ -159,7 +167,7 @@ extension BLEManager {
         logD("\(TAG): writeData: put data to queue, size=\(dataArray.count), data=\(HexDump.toHexString(dataArray))")
         
         // 确定写入类型
-        let currentWriteType: CBCharacteristicWriteType = forceDefaultWrite ? .withResponse : writeType
+        let currentWriteType: CBCharacteristicWriteType = forceDefaultWrite ? .withResponse : activeWriteType
         
         // 保存当前发送数据
         sendDataLock.lock()

@@ -121,8 +121,13 @@ public class BLEPortManage: PortManageProtocol {
     }
     
     /// 切换通知/指示订阅配置
-    public func onChangeBLEDescriptorInfo(uuid: String, typeName: String, status: Bool) {
-        bleManager.onChangeBLEDescriptorInfo(uuid: uuid, typeName: typeName, status: status)
+    public func onChangeBLEDescriptorInfo(
+        uuid: String, typeName: String, status: Bool,
+        serviceUUID: String? = nil, completion: ((Bool) -> Void)? = nil
+    ) {
+        bleManager.onChangeBLEDescriptorInfo(
+            uuid: uuid, typeName: typeName, status: status, serviceUUID: serviceUUID, completion: completion
+        )
     }
     
     /// 释放资源

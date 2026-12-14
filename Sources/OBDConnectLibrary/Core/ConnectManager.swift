@@ -317,14 +317,22 @@ public class ConnectManager: @unchecked Sendable {
     ///   - uuid: 特征 UUID
     ///   - typeName: 描述符类型名称
     ///   - status: 是否启用
+    ///   - serviceUUID: 要修改订阅的特征所属服务
+    ///   - completion: 主线程返回订阅变更是否成功
     ///
     /// - Note: 对应 Kotlin 的 `onChangeBleDescriptorInfo(uuid, typeName, status)`
-    public func onChangeBleDescriptorInfo(uuid: String, typeName: String, status: Bool) {
+    public func onChangeBleDescriptorInfo(
+        uuid: String, typeName: String, status: Bool,
+        serviceUUID: String? = nil, completion: ((Bool) -> Void)? = nil
+    ) {
         guard globalContext?.type == .ble,
               let blePort = globalContext?.port as? BLEPortManage else {
+            DispatchQueue.main.async { completion?(false) }
             return
         }
-        blePort.onChangeBLEDescriptorInfo(uuid: uuid, typeName: typeName, status: status)
+        blePort.onChangeBLEDescriptorInfo(
+            uuid: uuid, typeName: typeName, status: status, serviceUUID: serviceUUID, completion: completion
+        )
     }
     
     // MARK: - TCP Specific Methods

@@ -30,8 +30,12 @@ extension BLEManager {
     private func readRssiWithStatusTracking() {
         guard isConnected else { return }
         
-        if isDataSending {
-            logD("\(TAG): Data sending in progress, canceling RSSI read")
+        configStateLock.lock()
+        let descriptorWriting = isDescriptorWriting
+        configStateLock.unlock()
+        
+        if isDataSending || descriptorWriting {
+            logD("\(TAG): Data sending or descriptor writing in progress, canceling RSSI read")
             return
         }
         
@@ -140,9 +144,28 @@ extension BLEManager {
         stopRssiMonitoring()
         centralManager?.cancelPeripheralConnection(peripheral)
         connectedPeripheral = nil
+        
+        configStateLock.lock()
         readWriteCharacteristic = nil
-        subscriptionCaches.removeAll()
+        notifyUUID = nil
         writeUUID = nil
+        subscriptionCaches.removeAll()
+        isDescriptorWriting = false
+        configStateLock.unlock()
+        
+        discoveryLock.lock()
+        pendingCharacteristicsDiscoveryCount = 0
+        discoveryLock.unlock()
+        
+        notifyWaitLock.lock()
+        if let semaphore = pendingNotifySemaphore {
+            pendingNotifySuccess = false
+            pendingNotifyUUID = nil
+            pendingNotifySemaphore = nil
+            semaphore.signal()
+        }
+        notifyWaitLock.unlock()
+        
         mtu = 185
     }
     

@@ -34,6 +34,8 @@ public class BLEManager: NSObject, @unchecked Sendable {
     
     /// RSSI 读取超时时间（秒）
     internal let RSSI_READ_TIMEOUT: TimeInterval = 3.0
+    /// 描述符（通知/指示）状态更新超时时间（秒）
+    internal let DESCRIPTOR_WRITE_TIMEOUT: TimeInterval = 3.0
     /// 数据接收超时时间（秒）
     internal let RECEIVE_TIMEOUT: TimeInterval = 10.0
     
@@ -104,6 +106,22 @@ public class BLEManager: NSObject, @unchecked Sendable {
     internal var notifyUUID: CBUUID?
     internal var writeUUID: CBUUID?
     internal var subscriptionCaches: [SubscriptionCache] = []
+
+    /// 特征值配置串行队列（保证切换订阅严格串行且不阻塞主线程）
+    internal let configQueue = DispatchQueue(label: "com.obdconnect.ble.config", qos: .userInitiated)
+    /// 读写特征与订阅缓存状态锁
+    internal let configStateLock = NSLock()
+    /// 正在切换通知/指示状态标志（用于与后台 RSSI 读取互斥）
+    internal var isDescriptorWriting = false
+    /// 等待 didUpdateNotificationStateFor 回调的同步状态
+    internal let notifyWaitLock = NSLock()
+    internal var pendingNotifyUUID: CBUUID?
+    internal var pendingNotifyExpected: Bool = false
+    internal var pendingNotifySuccess: Bool = false
+    internal var pendingNotifySemaphore: DispatchSemaphore?
+    /// 服务特征发现剩余计数（等所有 Service 特征发现完成后再统一解析一次）
+    internal let discoveryLock = NSLock()
+    internal var pendingCharacteristicsDiscoveryCount: Int = 0
     
     internal let DEVICE_INFO_SERVICE_UUID = CBUUID(string: "180A")
     internal let MANUFACTURER_NAME_UUID = CBUUID(string: "2A29")
@@ -242,7 +260,12 @@ public class BLEManager: NSObject, @unchecked Sendable {
         }
         
         stopScan()
+        configStateLock.lock()
         readWriteCharacteristic = nil
+        notifyUUID = nil
+        writeUUID = nil
+        subscriptionCaches.removeAll()
+        configStateLock.unlock()
         addressForAccepted = nil
         
         guard let uuid = UUID(uuidString: identifier) else {

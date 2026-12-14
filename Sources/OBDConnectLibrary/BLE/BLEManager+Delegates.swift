@@ -141,9 +141,29 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
         
-        logD("\(TAG): didDiscoverServices - found \(peripheral.services?.count ?? 0) services")
+        let services = peripheral.services ?? []
+        logD("\(TAG): didDiscoverServices - found \(services.count) services")
         
-        peripheral.services?.forEach { service in
+        guard !services.isEmpty else {
+            logE("\(TAG): didDiscoverServices - no services found")
+            currentConnectState = .disconnected
+            
+            let callback = connectionCompletion
+            connectionCompletion = nil
+            
+            DispatchQueue.main.async { [weak self] in
+                callback?(.failure(.connectionFailed(underlyingError: NSError(domain: "BLE", code: -1, userInfo: [NSLocalizedDescriptionKey: "No BLE services found"]))))
+                self?.onDeviceDisconnect?()
+            }
+            closeGatt()
+            return
+        }
+        
+        discoveryLock.lock()
+        pendingCharacteristicsDiscoveryCount = services.count
+        discoveryLock.unlock()
+        
+        services.forEach { service in
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
@@ -151,15 +171,30 @@ extension BLEManager: CBPeripheralDelegate {
     /// 发现特征值回调
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         if let error = error {
-            logE("\(TAG): didDiscoverCharacteristics failed: \(error.localizedDescription)")
-            return
+            logE("\(TAG): didDiscoverCharacteristics failed for service \(service.uuid): \(error.localizedDescription)")
+        } else {
+            logD("\(TAG): didDiscoverCharacteristics for service \(service.uuid) - found \(service.characteristics?.count ?? 0) characteristics")
         }
         
-        logD("\(TAG): didDiscoverCharacteristics for service \(service.uuid) - found \(service.characteristics?.count ?? 0) characteristics")
+        // 等待全部 Service 完成特征发现后再统一解析一次，避免重复订阅和提前选错特征
+        discoveryLock.lock()
+        guard pendingCharacteristicsDiscoveryCount > 0 else {
+            discoveryLock.unlock()
+            return
+        }
+        pendingCharacteristicsDiscoveryCount -= 1
+        let remaining = pendingCharacteristicsDiscoveryCount
+        discoveryLock.unlock()
+        
+        guard remaining == 0 else { return }
         
         parseAllUUIDs(peripheral: peripheral)
         
-        if readWriteCharacteristic != nil && mtu > 0 {
+        configStateLock.lock()
+        let hasUsableCharacteristic = (readWriteCharacteristic != nil)
+        configStateLock.unlock()
+        
+        if hasUsableCharacteristic && mtu > 0 {
             logD("\(TAG): Service discovery completed, characteristic found")
             
             let callback = connectionCompletion
@@ -170,6 +205,8 @@ extension BLEManager: CBPeripheralDelegate {
             DispatchQueue.main.async {
                 callback?(.success(true))
             }
+        } else {
+            logE("\(TAG): Service discovery completed, but no usable characteristic found")
         }
     }
     
@@ -192,7 +229,11 @@ extension BLEManager: CBPeripheralDelegate {
         logD("\(TAG): onCharChange: \(String(data: value, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? HexDump.toHexString(value))")
         
         // 直接触发回调，就像 Android 的 onCharacteristicChanged 一样简单
-        if characteristic.uuid == notifyUUID {
+        configStateLock.lock()
+        let activeNotifyUUID = notifyUUID
+        configStateLock.unlock()
+        
+        if characteristic.uuid == activeNotifyUUID {
             isWaitingResponse = false
             onDataReceived?(value)
         }
@@ -264,12 +305,23 @@ extension BLEManager: CBPeripheralDelegate {
     
     /// 通知状态变更回调
     public func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        let succeeded = (error == nil)
         if let error = error {
             logE("\(TAG): didUpdateNotificationStateFor failed: \(error.localizedDescription)")
-            return
+        } else {
+            let state = characteristic.isNotifying ? "enabled" : "disabled"
+            logD("\(TAG): Notification \(state) for \(characteristic.uuid)")
         }
         
-        let state = characteristic.isNotifying ? "enabled" : "disabled"
-        logD("\(TAG): Notification \(state) for \(characteristic.uuid)")
+        notifyWaitLock.lock()
+        if let waitingUUID = pendingNotifyUUID,
+           waitingUUID == characteristic.uuid,
+           let semaphore = pendingNotifySemaphore {
+            pendingNotifySuccess = succeeded && (characteristic.isNotifying == pendingNotifyExpected)
+            pendingNotifyUUID = nil
+            pendingNotifySemaphore = nil
+            semaphore.signal()
+        }
+        notifyWaitLock.unlock()
     }
 }

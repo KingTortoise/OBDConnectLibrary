@@ -22,8 +22,14 @@ extension BLEManager {
     /// 2. 同时支持通知和写入的单一特征值
     /// 3. 仅通知或仅写入的特征值（不完整配置）
     internal func parseAllUUIDs(peripheral: CBPeripheral) {
-        // 重置特征值引用
+        // 重置特征值与订阅缓存（方案 A：重连/重新解析时恢复默认单选状态）
+        configStateLock.lock()
         readWriteCharacteristic = nil
+        notifyUUID = nil
+        writeUUID = nil
+        subscriptionCaches.removeAll()
+        configStateLock.unlock()
+
         var notifyCharacteristic: CBCharacteristic?
         var writeCharacteristic: CBCharacteristic?
         var combinedCharacteristic: CBCharacteristic?
@@ -62,14 +68,14 @@ extension BLEManager {
         if let notify = notifyCharacteristic, let write = writeCharacteristic {
             logD("\(TAG): Using separate characteristics - Notify: \(notify.uuid), Write: \(write.uuid)")
             
+            configStateLock.lock()
             notifyUUID = notify.uuid
             writeUUID = write.uuid
+            readWriteCharacteristic = write
+            configStateLock.unlock()
             
             // 开启通知
             enableCharacteristicNotification(peripheral: peripheral, characteristic: notify)
-            
-            // 设置写入特征值作为主要写入引用
-            readWriteCharacteristic = write
             return
         }
         
@@ -77,27 +83,31 @@ extension BLEManager {
         if let combined = combinedCharacteristic {
             logD("\(TAG): Using combined characteristic: \(combined.uuid)")
             
+            configStateLock.lock()
             notifyUUID = combined.uuid
             writeUUID = combined.uuid
+            readWriteCharacteristic = combined
+            configStateLock.unlock()
             
             // 开启通知
             enableCharacteristicNotification(peripheral: peripheral, characteristic: combined)
-            
-            // 设置为主要引用
-            readWriteCharacteristic = combined
             return
         }
         
         // 4. 最后尝试使用仅通知或仅写入的特征值
         logW("\(TAG): No ideal characteristic configuration found")
         if let notify = notifyCharacteristic {
+            configStateLock.lock()
             notifyUUID = notify.uuid
-            enableCharacteristicNotification(peripheral: peripheral, characteristic: notify)
             readWriteCharacteristic = notify
+            configStateLock.unlock()
+            enableCharacteristicNotification(peripheral: peripheral, characteristic: notify)
             logW("\(TAG): Fallback to notify-only characteristic: \(notify.uuid)")
         } else if let write = writeCharacteristic {
+            configStateLock.lock()
             writeUUID = write.uuid
             readWriteCharacteristic = write
+            configStateLock.unlock()
             logW("\(TAG): Fallback to write-only characteristic: \(write.uuid)")
         } else {
             logE("\(TAG): No usable characteristics found!")
@@ -123,8 +133,10 @@ extension BLEManager {
             subscriptionType = "INDICATE"
         }
         
-        // 添加到订阅缓存
-        subscriptionCaches.append(SubscriptionCache(characteristic: characteristic, subscriptionType: subscriptionType))
+        // 更新订阅缓存（保持单选一致）
+        configStateLock.lock()
+        subscriptionCaches = [SubscriptionCache(characteristic: characteristic, subscriptionType: subscriptionType)]
+        configStateLock.unlock()
         
         logD("\(TAG): Notification is enabled successfully (Characteristic UUID: \(characteristic.uuid))")
         return true
@@ -361,11 +373,13 @@ extension BLEManager {
     private func checkEachPropertyStatus(characteristic: CBCharacteristic) -> [String: Bool] {
         var propertyStatus: [String: Bool] = [:]
         
-        // 拷贝 subscriptionCaches 和 readWriteCharacteristic 到本地变量，
-        // 避免在遍历过程中被其他线程（closeGatt）修改导致竞态
+        // 加锁拷贝 subscriptionCaches、readWriteCharacteristic 和 writeType 到本地变量，
+        // 避免在遍历过程中被其他线程（closeGatt / configQueue）修改导致竞态
+        configStateLock.lock()
         let cachedSubscriptions = subscriptionCaches
         let cachedRwChar = readWriteCharacteristic
         let cachedWriteType = writeType
+        configStateLock.unlock()
         
         // 安全获取当前特征的 UUID 字符串，避免直接在闭包中访问可能失效的对象
         let charUUID = characteristic.uuid
